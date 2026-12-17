@@ -2021,6 +2021,8 @@ enum PanelMode { case player, settings, contextMenu, stats, statsData, setup, up
 
 final class UIState: ObservableObject {
     @Published var mode: PanelMode = .player
+    // The hidden panel keeps its views alive, so animations have to be told to stop.
+    @Published var panelVisible = false
 }
 
 // MARK: - Root view
@@ -2050,6 +2052,7 @@ struct RootView: View {
                 state: state,
                 settings: settings,
                 updater: updater,
+                panelVisible: ui.panelVisible,
                 onOpenSetup: { ui.mode = .setup },
                 onOpenUpdate: { ui.mode = .update }
             )
@@ -2188,7 +2191,7 @@ enum ImageColor {
 struct AlbumArtView: View {
     let url: String
     let data: Data?
-    let isPlaying: Bool
+    let isSpinning: Bool
     let vinyl: Bool
     let size: CGFloat
 
@@ -2215,7 +2218,7 @@ struct AlbumArtView: View {
         }
         .onAppear { updateTimer() }
         .onDisappear { timer?.invalidate() }
-        .onChange(of: isPlaying) { _, _ in updateTimer() }
+        .onChange(of: isSpinning) { _, _ in updateTimer() }
         .onChange(of: vinyl) { _, _ in updateTimer() }
     }
 
@@ -2239,7 +2242,7 @@ struct AlbumArtView: View {
 
     private func updateTimer() {
         timer?.invalidate()
-        guard vinyl, isPlaying else { return }
+        guard vinyl, isSpinning else { return }
         timer = Timer.scheduledTimer(withTimeInterval: 1.0 / 30.0, repeats: true) { _ in
             angle = angle.truncatingRemainder(dividingBy: 360) + 0.8
         }
@@ -2333,6 +2336,7 @@ struct PopoverView: View {
     @ObservedObject var state: SpotifyState
     @ObservedObject var settings: AppSettings
     @ObservedObject var updater: Updater
+    var panelVisible = true
     var onOpenSetup: () -> Void = {}
     var onOpenUpdate: () -> Void = {}
     @StateObject private var devices = DevicePickerModel()
@@ -2402,7 +2406,7 @@ struct PopoverView: View {
                                 AlbumArtView(
                                     url: t.artUrl,
                                     data: t.artworkData,
-                                    isPlaying: t.isPlaying,
+                                    isSpinning: t.isPlaying && panelVisible,
                                     vinyl: settings.vinylEnabled,
                                     size: 96
                                 )
@@ -4152,6 +4156,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         panel.alphaValue = 0
         panel.setFrameOrigin(NSPoint(x: targetX, y: targetY + 10))
         panel.orderFrontRegardless()
+        ui.panelVisible = true
 
         NSAnimationContext.runAnimationGroup { ctx in
             ctx.duration = 0.12
@@ -4188,6 +4193,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         }, completionHandler: { [weak self] in
             guard let self else { return }
             self.panel.orderOut(nil)
+            self.ui.panelVisible = false
             self.panel.alphaValue = 1
             self.panel.setFrameOrigin(origin)
         })
