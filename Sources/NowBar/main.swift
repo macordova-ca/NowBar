@@ -27,6 +27,10 @@ struct SpotifyTrack: Equatable {
     var kind: MediaKind
     var appName: String
     var bundleID: String
+    // Only reported by Spotifast.
+    var repeatMode: RepeatMode = .off
+    var saved: Bool?
+    var device = ""
 
     static let off = SpotifyTrack(
         name: "", artist: "", album: "", artUrl: "", artworkData: nil,
@@ -44,6 +48,17 @@ struct SpotifyTrack: Equatable {
 
     var isSpotify: Bool { kind == .spotify }
     var isMusic: Bool { kind == .music }
+    var isSpotifast: Bool { bundleID == SpotifastAPI.bundleID }
+
+    // Spotify and Spotifast mirror the same account, so they count as a single source.
+    var sourceID: String { isSpotify ? Self.off.bundleID : bundleID }
+
+    // Spotify only reports the first artist while Spotifast lists them all.
+    func isSameSong(as other: SpotifyTrack) -> Bool {
+        guard sourceID == other.sourceID, name == other.name else { return false }
+        if artist == other.artist { return true }
+        return isSpotify && (artist.hasPrefix(other.artist) || other.artist.hasPrefix(artist))
+    }
 
     var barTitle: String {
         if isOff { return "♪ —" }
@@ -290,6 +305,15 @@ enum L10n {
         "minutes": ["en": "Minutes", "es": "Minutos", "zh": "分钟"],
         "quit": ["en": "Quit NowBar", "es": "Cerrar NowBar", "zh": "退出 NowBar"],
         "setup_browsers_menu": ["en": "Set up browsers", "es": "Configurar navegadores", "zh": "设置浏览器"],
+        "source_auto": ["en": "Auto", "es": "Automático", "zh": "自动"],
+        "like": ["en": "Save to your library", "es": "Guardar en tu biblioteca", "zh": "保存到音乐库"],
+        "unlike": ["en": "Remove from your library", "es": "Quitar de tu biblioteca", "zh": "从音乐库移除"],
+        "repeat_off": ["en": "Repeat: off", "es": "Repetir: no", "zh": "循环：关闭"],
+        "repeat_context": ["en": "Repeat: album or playlist", "es": "Repetir: álbum o playlist", "zh": "循环：专辑或歌单"],
+        "repeat_track": ["en": "Repeat: this song", "es": "Repetir: esta canción", "zh": "循环：单曲"],
+        "change_device": ["en": "Change device", "es": "Cambiar dispositivo", "zh": "切换设备"],
+        "devices_loading": ["en": "Looking for devices…", "es": "Buscando dispositivos…", "zh": "正在查找设备…"],
+        "devices_empty": ["en": "No devices found", "es": "No se encontraron dispositivos", "zh": "未找到设备"],
         "language": ["en": "Language", "es": "Idioma", "zh": "语言"],
         "updates": ["en": "Updates", "es": "Actualizaciones", "zh": "更新"],
         "auto_check_updates": ["en": "Check on launch", "es": "Buscar al abrir", "zh": "启动时检查"],
@@ -337,6 +361,9 @@ final class StatsStore: ObservableObject {
     }
 
     @Published private(set) var data = Data()
+    private static let saveInterval: TimeInterval = 30
+    private var lastSave = Date()
+    private var currentTrack: SpotifyTrack?
     private var currentKey: String = ""
     private var currentArtist: String = ""
     private var currentSeconds: Double = 0
@@ -346,10 +373,10 @@ final class StatsStore: ObservableObject {
 
     func tick(_ t: SpotifyTrack) {
         guard let s = settings, s.statsEnabled, !t.isOff, t.isPlaying, t.isSpotify else { return }
-        let key = Self.trackKey(t)
-        if key != currentKey {
+        if currentTrack?.isSameSong(as: t) != true {
             commit()
-            currentKey = key
+            currentTrack = t
+            currentKey = Self.trackKey(t)
             currentArtist = t.artist
             currentSeconds = 0
         }
@@ -358,12 +385,13 @@ final class StatsStore: ObservableObject {
             let day = Self.todayKey()
             data.dailyMinutes[day, default: 0] += 1.0 / 60.0
         }
-        save()
+        if Date().timeIntervalSince(lastSave) >= Self.saveInterval { save() }
     }
 
     func trackChanged(to t: SpotifyTrack) {
         guard t.isOff || t.isSpotify else { return }
         commit()
+        currentTrack = t.isOff ? nil : t
         currentKey = t.isOff ? "" : Self.trackKey(t)
         currentArtist = t.artist
         currentSeconds = 0
@@ -406,7 +434,8 @@ final class StatsStore: ObservableObject {
         }
     }
 
-    private func save() {
+    func save() {
+        lastSave = Date()
         if let enc = try? JSONEncoder().encode(data) {
             try? enc.write(to: Self.fileURL, options: .atomic)
         }
@@ -1397,6 +1426,7 @@ enum MRCommand {
 
 enum SourceLauncher {
     static func open(_ t: SpotifyTrack) {
+        if t.isSpotifast { SpotifastAPI.show(); return }
         if t.isMusic { MusicAPI.reveal() }
         activateAndUnminimize(appName: t.appName, bundleID: t.bundleID)
     }
@@ -1806,11 +1836,20 @@ final class SpotifyState: ObservableObject {
     @Published private(set) var available: [SpotifyTrack] = []
     private var spotifyTrack: SpotifyTrack = .off
     private var musicTrack: SpotifyTrack = .musicOff
+    private var spotifastTrack: SpotifyTrack?
+    private var spotifastPolling = false
+    private var spotifastPending = 0
+    // Bumped by every command so a poll started before it can't undo its optimistic update.
+    private var spotifastEpoch = 0
+    private var queuedVolume: Int?
+    private var volumeInFlight = false
+    private static let spotifastSettleDelay: TimeInterval = 0.3
     weak var settings: AppSettings?
     var onTrackChange: ((SpotifyTrack) -> Void)?
-    private var lastKey: String = ""
+    private var lastTrack: SpotifyTrack = .off
 
     func refresh() {
+        pollSpotifast()
         spotifyTrack = SpotifyAPI.currentTrack()
         var mt = MusicAPI.currentTrack()
         if !mt.isOff, let cached = MusicArtwork.cached(artist: mt.artist, name: mt.name) {
@@ -1857,6 +1896,69 @@ final class SpotifyState: ObservableObject {
         }
     }
 
+    // Spotifast doesn't broadcast changes like Spotify does, so it is polled.
+    func pollSpotifast() {
+        guard !spotifastPolling, spotifastPending == 0 else { return }
+        guard SpotifastAPI.runningApp != nil else {
+            if spotifastTrack != nil {
+                spotifastTrack = nil
+                recompute()
+            }
+            return
+        }
+        spotifastPolling = true
+        let epoch = spotifastEpoch
+        SpotifastAPI.fetchTrack { [weak self] track in
+            guard let self else { return }
+            self.spotifastPolling = false
+            guard epoch == self.spotifastEpoch else { return }
+            self.spotifastTrack = track
+            self.recompute()
+        }
+    }
+
+    func sendToSpotifast(_ command: SpotifastCommand, completion: @escaping () -> Void = {}) {
+        spotifastEpoch += 1
+        spotifastPending += 1
+        if var track = spotifastTrack {
+            command.applyOptimistically(to: &track)
+            spotifastTrack = track
+            recompute()
+        }
+        SpotifastAPI.send(command) { [weak self] in
+            completion()
+            DispatchQueue.main.asyncAfter(deadline: .now() + Self.spotifastSettleDelay) {
+                guard let self else { return }
+                self.spotifastPending -= 1
+                self.pollSpotifast()
+            }
+        }
+    }
+
+    // Dragging the slider emits many values: only the latest one is sent after each command ends.
+    func setSpotifastVolume(_ value: Int) {
+        guard value != spotifastTrack?.volume || volumeInFlight else { return }
+        queuedVolume = value
+        flushSpotifastVolume()
+    }
+
+    private func flushSpotifastVolume() {
+        guard !volumeInFlight, let value = queuedVolume else { return }
+        queuedVolume = nil
+        volumeInFlight = true
+        sendToSpotifast(.volume(value)) { [weak self] in
+            self?.volumeInFlight = false
+            self?.flushSpotifastVolume()
+        }
+    }
+
+    // Both apps usually report the same playback; Spotifast wins unless Spotify alone is playing.
+    private var spotifySlot: SpotifyTrack {
+        guard let fast = spotifastTrack else { return spotifyTrack }
+        let spotifyIsElsewhere = spotifyTrack.isPlaying && !fast.isPlaying && !spotifyTrack.isSameSong(as: fast)
+        return spotifyIsElsewhere ? spotifyTrack : fast
+    }
+
     func optimisticTogglePlaying(for t: SpotifyTrack) {
         guard !t.isSpotify && !t.isMusic else { return }
         if let idx = otherTracks.firstIndex(where: { $0.bundleID == t.bundleID }) {
@@ -1875,23 +1977,23 @@ final class SpotifyState: ObservableObject {
 
     private func recompute() {
         var list: [SpotifyTrack] = []
-        if !spotifyTrack.isOff { list.append(spotifyTrack) }
+        let spotify = spotifySlot
+        if !spotify.isOff { list.append(spotify) }
         if !musicTrack.isOff { list.append(musicTrack) }
         list.append(contentsOf: otherTracks)
         if available != list { available = list }
 
         let next = pickActive(from: list)
-        let newKey = next.isOff ? "" : "\(next.bundleID)|\(next.name)—\(next.artist)"
-        let changed = !next.isOff && !lastKey.isEmpty && newKey != lastKey
+        let changed = !next.isOff && !lastTrack.isOff && !next.isSameSong(as: lastTrack)
         if next != track { track = next }
         if changed { onTrackChange?(next) }
-        lastKey = newKey
+        lastTrack = next
     }
 
     private func pickActive(from list: [SpotifyTrack]) -> SpotifyTrack {
         if list.isEmpty { return .off }
         if let pref = settings?.preferredSourceBundleID, !pref.isEmpty,
-           let match = list.first(where: { $0.bundleID == pref }) {
+           let match = list.first(where: { $0.sourceID == pref }) {
             return match
         }
         if let playing = list.first(where: { $0.isPlaying }) { return playing }
@@ -1900,13 +2002,14 @@ final class SpotifyState: ObservableObject {
         return list[0]
     }
 
-    func setPreferredSource(_ bundleID: String) {
-        settings?.preferredSourceBundleID = bundleID
+    // An empty ID follows whichever source is playing.
+    func setPreferredSource(_ sourceID: String) {
+        settings?.preferredSourceBundleID = sourceID
         recompute()
     }
 
     func tickPosition() {
-        guard !track.isOff, track.isPlaying else { return }
+        guard !track.isOff, track.isPlaying, !track.isSpotifast else { return }
         let next = min(track.position + 1, track.duration)
         track.position = next
     }
@@ -2232,6 +2335,7 @@ struct PopoverView: View {
     @ObservedObject var updater: Updater
     var onOpenSetup: () -> Void = {}
     var onOpenUpdate: () -> Void = {}
+    @StateObject private var devices = DevicePickerModel()
     @State private var accent: Color? = nil
     @State private var bannerDismissed = false
     @State private var anyBrowserUnconfigured = false
@@ -2337,7 +2441,22 @@ struct PopoverView: View {
                                     sendNext(t)
                                     state.refresh()
                                 }
-                                if t.isSpotify {
+                                if t.isSpotifast {
+                                    ControlButton(system: "shuffle", active: t.shuffling) {
+                                        state.sendToSpotifast(.shuffle(!t.shuffling))
+                                    }
+                                    ControlButton(
+                                        system: t.repeatMode == .track ? "repeat.1" : "repeat",
+                                        active: t.repeatMode != .off
+                                    ) {
+                                        state.sendToSpotifast(.repeatMode(t.repeatMode.next))
+                                    }
+                                    .help(tr("repeat_\(t.repeatMode.rawValue)", settings.language))
+                                    LikeButton(saved: t.saved) {
+                                        state.sendToSpotifast(.toggleLike(t))
+                                    }
+                                    .help(tr(t.saved == true ? "unlike" : "like", settings.language))
+                                } else if t.isSpotify {
                                     ControlButton(system: "shuffle", active: t.shuffling) {
                                         SpotifyAPI.toggleShuffle(!t.shuffling)
                                         state.refresh()
@@ -2366,7 +2485,14 @@ struct PopoverView: View {
                     }
 
                     if settings.showProgress {
-                        ProgressSlider(state: state)
+                        ProgressSlider(state: state) {
+                            if t.isSpotifast { deviceButton(for: t) }
+                        }
+                    } else if t.isSpotifast {
+                        deviceButton(for: t)
+                    }
+                    if t.isSpotifast, devices.expanded {
+                        DeviceList(picker: devices, state: state, lang: settings.language)
                     }
                 }
                 .padding(12)
@@ -2384,6 +2510,10 @@ struct PopoverView: View {
         }
     }
 
+    private func deviceButton(for t: SpotifyTrack) -> some View {
+        DeviceButton(picker: devices, device: t.device, lang: settings.language)
+    }
+
     private func refreshBrowserBannerStatus() {
         if settings.onboardingCompleted { return }
         DispatchQueue.global(qos: .utility).async {
@@ -2393,12 +2523,14 @@ struct PopoverView: View {
     }
 
     private func sendPrevious(_ t: SpotifyTrack) {
+        if t.isSpotifast { state.sendToSpotifast(.previous); return }
         if t.isSpotify { SpotifyAPI.perform("previous track"); return }
         if t.isMusic { MusicAPI.perform("previous track"); return }
         BrowserJS.previous(bundleID: t.bundleID)
     }
 
     private func sendPlayPause(_ t: SpotifyTrack) {
+        if t.isSpotifast { state.sendToSpotifast(.playPause); return }
         if t.isSpotify { SpotifyAPI.perform("playpause"); return }
         if t.isMusic { MusicAPI.perform("playpause"); return }
         state.optimisticTogglePlaying(for: t)
@@ -2406,6 +2538,7 @@ struct PopoverView: View {
     }
 
     private func sendNext(_ t: SpotifyTrack) {
+        if t.isSpotifast { state.sendToSpotifast(.next); return }
         if t.isSpotify { SpotifyAPI.perform("next track"); return }
         if t.isMusic { MusicAPI.perform("next track"); return }
         BrowserJS.next(bundleID: t.bundleID)
@@ -2628,18 +2761,35 @@ struct SourceSwitcher: View {
 
     var body: some View {
         HStack(spacing: 4) {
-            ForEach(state.available, id: \.bundleID) { src in
+            autoPill
+            ForEach(state.available, id: \.sourceID) { src in
                 pill(for: src)
             }
             Spacer(minLength: 0)
         }
     }
 
+    private var autoPill: some View {
+        let active = settings.preferredSourceBundleID.isEmpty
+        return Button(action: { state.setPreferredSource("") }) {
+            Text(tr("source_auto", settings.language))
+                .font(.system(size: 10, weight: active ? .semibold : .regular))
+                .lineLimit(1)
+                .padding(.horizontal, 8)
+                .padding(.vertical, 3)
+                .background(
+                    RoundedRectangle(cornerRadius: 10)
+                        .fill(Color.primary.opacity(active ? 0.22 : 0.08))
+                )
+        }
+        .buttonStyle(.plain)
+    }
+
     private func pill(for src: SpotifyTrack) -> some View {
-        let active = src.bundleID == state.track.bundleID
+        let active = src.sourceID == state.track.sourceID
         let accent = pillTint(for: src)
         return Button(action: {
-            state.setPreferredSource(src.bundleID)
+            state.setPreferredSource(src.sourceID)
         }) {
             HStack(spacing: 4) {
                 Image(systemName: pillIcon(for: src))
@@ -2794,14 +2944,17 @@ struct VerticalVolumeSlider: View {
 
     private func applyVolume() {
         let v = Int(localValue)
-        if state.track.isSpotify { SpotifyAPI.setVolume(v) }
+        if state.track.isSpotifast { state.setSpotifastVolume(v) }
+        else if state.track.isSpotify { SpotifyAPI.setVolume(v) }
         else if state.track.isMusic { MusicAPI.setVolume(v) }
         else { state.setSystemVolume(v) }
     }
 }
 
-struct ProgressSlider: View {
+struct ProgressSlider<Center: View>: View {
     @ObservedObject var state: SpotifyState
+    // Shown between the elapsed and total times.
+    @ViewBuilder let center: Center
     @State private var localValue: Double = 0
     @State private var editing = false
 
@@ -2816,7 +2969,8 @@ struct ProgressSlider: View {
                     localValue = pct * duration
                 },
                 onEnded: {
-                    if state.track.isSpotify { SpotifyAPI.seek(localValue) }
+                    if state.track.isSpotifast { state.sendToSpotifast(.seek(localValue)) }
+                    else if state.track.isSpotify { SpotifyAPI.seek(localValue) }
                     else if state.track.isMusic { MusicAPI.seek(localValue) }
                     else { BrowserJS.seek(bundleID: state.track.bundleID, seconds: localValue) }
                     state.track.position = localValue
@@ -2825,10 +2979,12 @@ struct ProgressSlider: View {
             )
             .frame(height: 10)
 
-            HStack {
+            HStack(spacing: 8) {
                 Text(format(localValue))
-                Spacer()
+                    .frame(maxWidth: .infinity, alignment: .leading)
+                center.layoutPriority(1)
                 Text(format(duration))
+                    .frame(maxWidth: .infinity, alignment: .trailing)
             }
             .font(.system(size: 9, design: .monospaced))
             .foregroundStyle(.secondary)
@@ -3800,6 +3956,7 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     private var refreshTimer: Timer?
     private var tickTimer: Timer?
     private var outsideClickMonitor: Any?
+    private var barTitleObserver: AnyCancellable?
 
     func applicationDidFinishLaunching(_ notification: Notification) {
         DispatchQueue.global(qos: .utility).async {
@@ -3870,17 +4027,22 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         container.addSubview(vibrant)
         panel.contentView = container
 
+        // Sources answer asynchronously, so the title follows the track instead of each refresh.
+        barTitleObserver = state.$track
+            .map(\.barTitle)
+            .removeDuplicates()
+            .sink { [weak self] title in self?.statusItem.button?.title = title }
+
         state.refresh()
-        updateBarTitle()
 
         refreshTimer = Timer.scheduledTimer(withTimeInterval: 5, repeats: true) { [weak self] _ in
             self?.state.refresh()
-            self?.updateBarTitle()
         }
 
         tickTimer = Timer.scheduledTimer(withTimeInterval: 1, repeats: true) { [weak self] _ in
             guard let self else { return }
             self.state.tickPosition()
+            self.state.pollSpotifast()
             self.stats.tick(self.state.track)
         }
 
@@ -3938,12 +4100,11 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
     @objc private func spotifyChanged() {
         DispatchQueue.main.async {
             self.state.refresh()
-            self.updateBarTitle()
         }
     }
 
-    private func updateBarTitle() {
-        statusItem.button?.title = state.track.barTitle
+    func applicationWillTerminate(_ notification: Notification) {
+        if settings.statsEnabled { stats.save() }
     }
 
     @objc private func handleClick(_ sender: Any?) {
@@ -3977,7 +4138,6 @@ final class AppDelegate: NSObject, NSApplicationDelegate {
         guard let button = statusItem.button,
               let buttonWindow = button.window else { return }
         state.refresh()
-        updateBarTitle()
 
         hosting.view.layoutSubtreeIfNeeded()
         let size = hosting.view.fittingSize

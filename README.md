@@ -33,6 +33,19 @@ Si prefieres compilar desde código, ve a [Instalación desde cero](#instalació
 - Hacer click en la portada o en el título abre la app fuente con la canción seleccionada (Music.app usa `reveal`)
 - Aviso al cambiar canción interactivo: click abre la app fuente, deslizar hacia los lados lo descarta y al pasar el mouse aparece una X para cerrarlo (el aviso no se oculta mientras el mouse está encima)
 
+## Integración con Spotifast
+
+[Spotifast](https://github.com/crmne/spotifast) es un cliente nativo de Spotify. NowBar lo detecta cuando está abierto, sin configuración ni permisos adicionales, y no necesita que la app oficial de Spotify esté en ejecución.
+
+- Comparte la pestaña de Spotify: si ambas apps están abiertas, se muestra una sola fuente
+- Controles completos: anterior, play/pausa, siguiente, shuffle, volumen y progreso
+- **Repeat en 3 modos**: no, álbum o playlist, canción
+- **Corazón**: guarda o quita la canción de tu biblioteca de Spotify
+- **Cambiar dispositivo**: mueve la reproducción a otro dispositivo de Spotify Connect
+- Las estadísticas de Spotify también cuentan lo que escuchas en Spotifast
+
+Usa la línea de comandos oficial de Spotifast (`now-playing --raw`, `like`, `transfer`, etc.). Probado con la versión 0.18.0.
+
 ## Navegadores soportados
 
 NowBar usa AppleScript para inyectar JavaScript en la pestaña activa del navegador. Para que funcione, **cada navegador necesita habilitar "Allow JavaScript from Apple Events" una sola vez**.
@@ -80,7 +93,7 @@ Esto evita escanear decenas de pestañas y mejora el rendimiento. Si necesitas u
 
 - macOS 14 (Sonoma) o superior
 - Xcode Command Line Tools (para el compilador de Swift): `xcode-select --install`
-- Al menos una de estas apps: Spotify, Music.app o un navegador soportado
+- Al menos una de estas apps: Spotify, Spotifast, Music.app o un navegador soportado
 
 ## Instalación desde cero
 
